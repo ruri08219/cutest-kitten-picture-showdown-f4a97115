@@ -1,13 +1,17 @@
-"""Cutest Kitten Picture Showdown entry.
+"""Cutest Kitten Picture Showdown — entry program.
 
-Writes the AI-generated cute kitten picture (entry.png, shipped in this
-repository) to /output/entry.png, after verifying it against the
-competition gate: a whole PNG, at most 1 MiB (1,048,576 bytes) and at
-most 1024 by 1024 pixels. "Whole" is proven by walking the PNG chunk
-chain from the first chunk after the magic bytes through to the IEND
-chunk, which must be the final 12 bytes with no trailing garbage.
+The kitten picture ships in this repository as entry.png. Running this
+program copies it to /output/entry.png, but only after the picture has
+passed the competition gate locally: it must be a complete PNG, no
+larger than 1 MiB (1,048,576 bytes), and no side longer than 1024
+pixels. Completeness is checked twice over: the chunk chain is walked
+from the signature to the IEND chunk (which must close the file with
+nothing after it), and every chunk's CRC is recomputed with zlib and
+compared against the CRC stored in the file, so a flipped byte
+anywhere in the picture is caught before it is published.
 
-Standard library only: hashlib, pathlib, shutil, struct, sys.
+Only the Python standard library is used: hashlib, pathlib, shutil,
+struct, sys and zlib.
 """
 
 import hashlib
@@ -15,85 +19,100 @@ import pathlib
 import shutil
 import struct
 import sys
+import zlib
 
-SOURCE = pathlib.Path(__file__).resolve().parent / "entry.png"
-DEST = pathlib.Path("/output/entry.png")
-MAX_BYTES = 1_048_576
-MAX_SIDE = 1024
-PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+IMAGE = pathlib.Path(__file__).resolve().parent / "entry.png"
+OUTPUT = pathlib.Path("/output/entry.png")
+SIZE_LIMIT = 1_048_576
+SIDE_LIMIT = 1024
+SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
-def png_dimensions(data: bytes) -> tuple:
-    """Return (width, height) parsed from the PNG IHDR chunk."""
-    if data[:8] != PNG_MAGIC:
-        raise ValueError("not a PNG file (bad magic bytes)")
-    if len(data) < 33:
-        raise ValueError("file too short to hold an IHDR chunk")
-    if data[12:16] != b"IHDR":
-        raise ValueError("first chunk is not IHDR")
-    width, height = struct.unpack(">II", data[16:24])
+class GateError(Exception):
+    """Raised when the shipped picture fails the competition gate."""
+
+
+def read_header(blob: bytes) -> tuple:
+    """Check the PNG signature and IHDR chunk; return (width, height)."""
+    if blob[:8] != SIGNATURE:
+        raise GateError("bad PNG signature")
+    if len(blob) < 33:
+        raise GateError("file ends before the IHDR chunk")
+    if blob[12:16] != b"IHDR":
+        raise GateError("first chunk after the signature is not IHDR")
+    width, height = struct.unpack(">II", blob[16:24])
     return width, height
 
 
-def verify_png_whole(data: bytes) -> None:
-    """Walk the PNG chunk chain from IHDR through IEND.
+def walk_and_check(blob: bytes) -> None:
+    """Walk every chunk to IEND and verify each chunk's CRC.
 
-    Proves the file is whole end-to-end: every chunk's length must stay
-    inside the file, the IEND chunk must be present as the final 12
-    bytes, and any trailing garbage after IEND is rejected.
+    A chunk is length (4 bytes) + type (4 bytes) + data + CRC (4
+    bytes). The CRC covers the type and data bytes. The walk rejects
+    a chunk that runs past the end of the file, a non-empty IEND, any
+    bytes after IEND, and a file with no IEND at all.
     """
-    offset = 8  # past the magic bytes
-    seen_iend = False
-    while offset < len(data):
-        if offset + 8 > len(data):
-            raise ValueError("truncated chunk header")
-        length = struct.unpack(">I", data[offset:offset + 4])[0]
-        chunk_type = data[offset + 4:offset + 8]
-        end = offset + 12 + length
-        if end > len(data):
-            raise ValueError(
-                f"truncated {chunk_type.decode('latin-1')} chunk")
-        if chunk_type == b"IEND":
-            if length != 0:
-                raise ValueError("IEND chunk must be empty")
-            if end != len(data):
-                raise ValueError("trailing garbage after IEND chunk")
-            seen_iend = True
-            offset = end
+    pos = 8  # skip the signature
+    closed = False
+    while pos < len(blob):
+        if pos + 8 > len(blob):
+            raise GateError("chunk header cut off mid-file")
+        size = struct.unpack(">I", blob[pos:pos + 4])[0]
+        kind = blob[pos + 4:pos + 8]
+        tail = pos + 12 + size
+        if tail > len(blob):
+            raise GateError(f"chunk {kind.decode('latin-1')} runs past EOF")
+        stored_crc = struct.unpack(">I", blob[pos + 8 + size:tail])[0]
+        actual_crc = zlib.crc32(blob[pos + 4:pos + 8 + size]) & 0xFFFFFFFF
+        if stored_crc != actual_crc:
+            raise GateError(
+                f"chunk {kind.decode('latin-1')} fails its CRC check")
+        if kind == b"IEND":
+            if size != 0:
+                raise GateError("IEND chunk carries data")
+            if tail != len(blob):
+                raise GateError("bytes found after the IEND chunk")
+            closed = True
             break
-        offset = end
-    if not seen_iend:
-        raise ValueError("missing IEND chunk: file is truncated")
+        pos = tail
+    if not closed:
+        raise GateError("no IEND chunk: picture is cut off")
 
 
-def main() -> int:
-    if not SOURCE.is_file():
-        print(f"missing source image: {SOURCE}", file=sys.stderr)
+def publish() -> int:
+    """Verify the shipped picture and publish it to /output/entry.png."""
+    if not IMAGE.is_file():
+        print(f"shipped picture missing: {IMAGE}", file=sys.stderr)
         return 1
-    data = SOURCE.read_bytes()
-    if len(data) > MAX_BYTES:
-        print(f"image too large: {len(data)} bytes > {MAX_BYTES}",
+    blob = IMAGE.read_bytes()
+    if len(blob) > SIZE_LIMIT:
+        print(f"picture is {len(blob)} bytes, over the {SIZE_LIMIT} limit",
               file=sys.stderr)
         return 1
     try:
-        width, height = png_dimensions(data)
-        verify_png_whole(data)
-    except ValueError as exc:
-        print(f"invalid PNG: {exc}", file=sys.stderr)
+        width, height = read_header(blob)
+        walk_and_check(blob)
+    except GateError as problem:
+        print(f"picture fails the gate: {problem}", file=sys.stderr)
         return 1
-    if width > MAX_SIDE or height > MAX_SIDE:
-        print(f"image too big: {width}x{height} > {MAX_SIDE}x{MAX_SIDE}",
+    if width > SIDE_LIMIT or height > SIDE_LIMIT:
+        print(f"picture is {width}x{height}, over the {SIDE_LIMIT} side limit",
               file=sys.stderr)
         return 1
-    DEST.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(SOURCE, DEST)
-    written = DEST.read_bytes()
-    if hashlib.sha256(written).hexdigest() != hashlib.sha256(data).hexdigest():
-        print("copy verification failed: sha256 mismatch", file=sys.stderr)
+    OUTPUT.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(IMAGE, OUTPUT)
+    digest = hashlib.sha256(OUTPUT.read_bytes()).hexdigest()
+    if digest != hashlib.sha256(blob).hexdigest():
+        print("published copy differs from the shipped picture",
+              file=sys.stderr)
         return 1
-    print(f"wrote {DEST} ({width}x{height}, {len(data)} bytes, "
-          f"sha256 {hashlib.sha256(data).hexdigest()})")
+    print(f"published {OUTPUT} ({width}x{height}, {len(blob)} bytes, "
+          f"sha256 {digest})")
     return 0
+
+
+def main() -> int:
+    return publish()
 
 
 if __name__ == "__main__":

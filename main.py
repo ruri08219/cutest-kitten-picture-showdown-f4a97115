@@ -41,6 +41,8 @@ def read_header(blob: bytes) -> tuple:
     if blob[12:16] != b"IHDR":
         raise GateError("first chunk after the signature is not IHDR")
     width, height = struct.unpack(">II", blob[16:24])
+    if width == 0 or height == 0:
+        raise GateError("IHDR declares a zero-sized picture")
     return width, height
 
 
